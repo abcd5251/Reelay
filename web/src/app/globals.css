@@ -5,7 +5,7 @@
   --color-panel: #0e121a;
   --color-panel-2: #141924;
   --color-line: rgb(255 255 255 / 0.08);
-  --color-bnb: #f3ba2f;
+  --color-gold: #f3ba2f;
   --color-lime: #d4ff3f;
   --color-mint: #34d399;
   --color-sky: #60a5fa;
@@ -46,7 +46,7 @@ body {
   color: transparent;
 }
 
-.glow-bnb {
+.glow-gold {
   box-shadow:
     0 0 0 1px rgb(243 186 47 / 0.45),
     0 0 32px -6px rgb(243 186 47 / 0.55);
