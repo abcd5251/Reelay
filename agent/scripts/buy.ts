@@ -46,3 +46,4 @@ const receipt = res.headers.get("PAYMENT-RESPONSE") ?? res.headers.get("X-PAYMEN
 console.log(`← ${res.status} in ${((Date.now() - t0) / 1000).toFixed(1)}s`);
 if (receipt) console.log("  settlement:", JSON.parse(Buffer.from(receipt, "base64").toString()));
 console.log(JSON.stringify(await res.json(), null, 2));
+process.exit(res.ok ? 0 : 1);

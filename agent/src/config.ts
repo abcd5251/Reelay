@@ -14,10 +14,12 @@ const Env = z.object({
   /** HCS topic the agent publishes its revenue/cost ledger to (created by `npm run setup`). */
   LEDGER_TOPIC_ID: z.string().regex(/^0\.0\.\d+$/).optional(),
   /**
-   * Account that fronts the Anthropic bill. The agent reimburses it in HBAR for
-   * the exact metered inference cost of every job, so the agent pays its own way.
+   * Account that fronts the Anthropic and hosting bills. The agent pays it in HBAR
+   * for the exact metered inference cost of every job and its hosting, so it pays its own way.
    */
-  INFERENCE_PAYEE_ACCOUNT_ID: z.string().regex(/^0\.0\.\d+$/).optional(),
+  OPERATOR_PAYEE_ACCOUNT_ID: z.string().regex(/^0\.0\.\d+$/).optional(),
+  /** Real daily price of the machine the agent runs on, accrued hourly and paid with the inference bill. 0 = off. */
+  COMPUTE_USD_PER_DAY: z.coerce.number().min(0).default(0),
   /** Wallets the builder controls. Payments from these are logged but never counted as revenue. */
   SELF_WALLETS: csv,
   FACILITATOR_URL: z.string().url().optional(),
@@ -32,7 +34,13 @@ const Env = z.object({
   REIMBURSE_THRESHOLD_USD: z.coerce.number().default(0.05),
 });
 
-const parsed = Env.safeParse(process.env);
+// Older name for the payee.
+if (!process.env.OPERATOR_PAYEE_ACCOUNT_ID && process.env.INFERENCE_PAYEE_ACCOUNT_ID)
+  process.env.OPERATOR_PAYEE_ACCOUNT_ID = process.env.INFERENCE_PAYEE_ACCOUNT_ID;
+// `NAME=` in .env means "not set", not "set to an empty string".
+const parsed = Env.safeParse(
+  Object.fromEntries(Object.entries(process.env).filter(([, v]) => v !== undefined && v.trim() !== "")),
+);
 if (!parsed.success) {
   console.error("Invalid environment. Copy .env.example to .env and fill it in.\n");
   for (const i of parsed.error.issues) console.error(`  ${i.path.join(".")}: ${i.message}`);

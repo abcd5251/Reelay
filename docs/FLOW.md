@@ -26,7 +26,7 @@ flowchart LR
 
   C[Claude API]
   S[Partner x402 agent]
-  IP[(Inference payee)]
+  IP[(Operator payee<br/>Anthropic + hosting bills)]
   W[Site /books]
 
   B1 -- POST /v1/* --> G --> P
@@ -73,6 +73,7 @@ sequenceDiagram
     R-->>B: 200 + output + PAYMENT-RESPONSE (tx id)
   else failed
     C-->>R: error / refusal / truncated
+    R->>R: book the wasted tokens as cost, lower success rate
     R->>R: cancel settlement
     R->>H: HCS: "not-charged" event
     R-->>B: 502 {charged:false}
@@ -85,19 +86,22 @@ sequenceDiagram
 sequenceDiagram
   participant R as Reelay
   participant M as Mirror node
-  participant IP as Inference payee
+  participant IP as Operator payee
   participant T as HCS topic
 
   loop every 60s
     R->>M: balance, HBAR/USD
     R->>R: set mode from balance
-    opt owed inference ≥ threshold
-      R->>IP: HBAR transfer (exact metered Claude cost)
+    opt owed inference + compute ≥ threshold
+      R->>IP: HBAR transfer (exact metered Claude + hosting cost)
       R->>T: payout + network-fee entries
     end
   end
+  loop every hour
+    R->>R: accrue hosting cost (COMPUTE_USD_PER_DAY)
+  end
   loop every 15 min
-    R->>T: checkpoint (P&L summary)
+    R->>T: HCS fee roll-up + checkpoint (P&L summary)
   end
 ```
 
@@ -122,10 +126,11 @@ stateDiagram-v2
 ## 5. Pricing
 
 ```
-price_usd  = max($0.005, avg_cost / (1 − TARGET_MARGIN)) × mode × demand
+expected   = avg_attempt_cost / success_rate + partner spend
+price_usd  = max($0.005, expected / (1 − TARGET_MARGIN)) × mode × demand
 price_hbar = price_usd / HBAR_USD (mirror node)
-avg_cost   = EMA of real per-job cost (tokens × model price + partner spend)
-profit     = external revenue − (inference + HCS + network + subcontract)
+avg_attempt_cost = EMA of real per-call Claude cost (failed calls included)
+profit     = external revenue − (inference + compute + HCS + network + subcontract)
 runway     = balance / last-24h burn
 ```
 

@@ -18,6 +18,15 @@ import type { ProductId } from "./products.js";
 
 const URL_ = process.env.SUBCONTRACT_URL;
 const BODY_KEY = process.env.SUBCONTRACT_BODY_KEY ?? "query";
+/**
+ * Optional JSON body template; {{query}} is replaced with the request. E.g. for an
+ * OpenAI-compatible agent: {"model":"...","messages":[{"role":"user","content":"{{query}}"}]}
+ */
+const BODY_TEMPLATE = process.env.SUBCONTRACT_BODY_TEMPLATE;
+const bodyFor = (query: string) =>
+  BODY_TEMPLATE
+    ? BODY_TEMPLATE.replaceAll("{{query}}", JSON.stringify(query).slice(1, -1))
+    : JSON.stringify({ [BODY_KEY]: query });
 const MAX_HBAR = Number(process.env.SUBCONTRACT_MAX_HBAR ?? 2);
 export const SUBCONTRACT_PRODUCTS = (process.env.SUBCONTRACT_PRODUCTS ?? "storyboard").split(",");
 
@@ -55,7 +64,7 @@ export async function buyContext(query: string, jobId: string, product: ProductI
     const res = await payFetch(URL_, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({ [BODY_KEY]: query }),
+      body: bodyFor(query),
       signal: AbortSignal.timeout(60_000),
     });
     if (!res.ok) {

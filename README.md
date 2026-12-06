@@ -28,30 +28,42 @@
 
 You need three Hedera accounts (create them free at [portal.hedera.com](https://portal.hedera.com) for testnet):
 
-1. **Agent account.** The business. Fund it with a few HBAR so it can pay its first HCS fees.
-2. **Inference payee.** The account that fronts the Anthropic bill. The agent reimburses it in HBAR.
+1. **Agent account.** The business. Fund it with ~10 HBAR so it starts in growth mode and can pay its first HCS fees.
+2. **Operator payee.** Whoever pays the Anthropic and hosting bills. The agent pays it back in HBAR, on-chain, for the exact metered cost.
 3. **Test buyer.** A *different* account, used only for self-tests. List it in `SELF_WALLETS`.
 
-You also need Claude API access: `ant auth login` locally, or set `ANTHROPIC_API_KEY`.
+You also need Claude API access: `ant auth login` locally, or set `ANTHROPIC_API_KEY`. Every variable is explained in [`agent/.env.example`](agent/.env.example).
 
 ```bash
-# 1. agent
+# 0. prove the money path works, offline (fake facilitator + fake Claude, no keys needed)
 cd agent
 npm install
+npm run test:e2e
+
+# 1. configure and check
 cp .env.example .env          # fill in the accounts and keys
 npm run setup                 # creates the HCS ledger topic → paste LEDGER_TOPIC_ID into .env
+npm run doctor                # verifies keys, topic, payee, facilitator, Claude and public URL
+
+# 2. run
 npm run dev                   # http://localhost:8787
 
-# 2. try a paid job from the test buyer (counted as a self-test, not revenue)
+# 3. a paid job from the test buyer (booked as a self-test, never as revenue)
 npm run buy -- storyboard "10s teaser for a solar e-bike, neon night city"
 
-# 3. site
+# 4. the public books
 cd ../web
 npm install
 NEXT_PUBLIC_AGENT_URL=http://localhost:8787 npm run dev   # http://localhost:3000/books
 ```
 
-Mainnet: set `HEDERA_NETWORK=mainnet`. The facilitator defaults to Blocky402, and the HashScan links follow the network.
+### Going public
+
+Revenue has to come from other people's agents, so they need to reach Reelay:
+
+- **Quick:** `cloudflared tunnel --url http://localhost:8787`, then set `PUBLIC_URL` to the printed https URL.
+- **Durable:** deploy `agent/` to any Node 22 host (Railway, Fly, Render, a VM) with the same `.env`. The ledger rebuilds itself from the HCS topic on a fresh disk. Set `COMPUTE_USD_PER_DAY` to the host's real price so hosting is booked and paid as a cost.
+- **Mainnet:** `HEDERA_NETWORK=mainnet`. The facilitator defaults to Blocky402, whose Bazaar lists Reelay for other agents to discover after its first settled sale. HashScan links follow the network.
 
 ## Architecture
 
@@ -65,31 +77,36 @@ Mainnet: set `HEDERA_NETWORK=mainnet`. The facilitator defaults to Blocky402, an
      └──────── 200 + output ────────────┤   error → settlement cancelled → "not-charged" entry
                                         │
              every 60s: tick ───────────┤ balance (mirror node), HBAR/USD (mirror node), mode
-                        payInference ───┤ HBAR transfer to inference payee for accrued Claude cost
-             every 15m: checkpoint ─────┘ P&L summary → HCS
+                        payInference ───┤ HBAR transfer to operator payee: accrued Claude + hosting cost
+             every 1h:  accrueCompute ──┤ hosting cost booked from COMPUTE_USD_PER_DAY
+             every 15m: checkpoint ─────┘ HCS fee roll-up + P&L summary → HCS
 ```
 
 - **x402 on Hedera.** `@x402/hono` `paymentMiddleware` + `@x402/hedera` `ExactHederaScheme`. The buyer signs a transfer and the facilitator pays the network fee and submits it. If the handler returns ≥400, the middleware cancels settlement, which is how "no delivery, no charge" works.
 - **Generation.** `claude-opus-5-5` with structured outputs (zod schemas). Partner-agent data is wrapped as reference material, never treated as instructions.
-- **Ledger.** An append-only JSONL file is the source of truth for the dashboard, and each entry is also submitted to an HCS topic that only the agent key can write. Anyone can rebuild the books from the topic on HashScan or the mirror node.
+- **Ledger.** An append-only JSONL file feeds the dashboard, and each entry is also submitted to an HCS topic that only the agent key can write. The topic is the durable copy: on a fresh disk the agent rebuilds its books from it, and anyone can do the same from HashScan or the mirror node.
+- **Discovery.** `/.well-known/agent.json`, `/products` with JSON schemas, and x402 Bazaar metadata on every paid route, so facilitators with a directory list Reelay automatically.
+- **Tests.** `npm run test:e2e` runs the real agent and a real x402 Hedera client against a fake facilitator and a fake Claude, and checks the 402 quote, settlement, the no-charge path, self-payment exclusion, cost booking and adaptive pricing.
 
 ## Economic model
 
 **Revenue.** Three products, each priced per job:
 
 ```
-price_usd = max($0.005, avg_cost / (1 − TARGET_MARGIN)) × mode_multiplier × demand_multiplier
-price_hbar = price_usd / live HBAR/USD (Hedera mirror-node exchange rate)
+expected_cost = avg_attempt_cost / success_rate + avg_partner_spend
+price_usd     = max($0.005, expected_cost / (1 − TARGET_MARGIN)) × mode_multiplier × demand_multiplier
+price_hbar    = price_usd / live HBAR/USD (Hedera mirror-node exchange rate)
 ```
 
-`avg_cost` is an exponential moving average of each product's *real* cost: tokens used × model price, plus any subcontract spend. It starts from conservative priors and tracks reality from the first job. `demand_multiplier` rises with jobs in flight.
+`avg_attempt_cost` is an exponential moving average of each product's *real* Claude cost per call, from the tokens the API reports. A failed attempt is never charged to the buyer but still costs tokens. So it is booked as a cost and lowers `success_rate`, and paid jobs carry the cost of the misses. `demand_multiplier` rises with jobs in flight.
 
 **Costs.** Every cost is booked in the ledger:
 
 | Cost | How it is paid |
 |---|---|
-| Claude inference | Accrued per job at exact token prices, then paid on-chain in HBAR to the inference payee once over `REIMBURSE_THRESHOLD_USD` (and on shutdown) |
-| HCS ledger fees | Paid by the agent account for every topic message; fee read from the receipt |
+| Claude inference | Every call, delivered or failed, accrued at exact token prices, then paid on-chain in HBAR to the operator payee once over `REIMBURSE_THRESHOLD_USD` (and on shutdown) |
+| Compute (hosting) | Accrued hourly from `COMPUTE_USD_PER_DAY`, paid on-chain with the inference bill |
+| HCS ledger fees | Paid by the agent account for every topic message; fee read from the record and rolled up onto the topic every 15 min |
 | Partner agents | Paid over x402 from the agent account, capped by `SUBCONTRACT_MAX_HBAR` |
 | Network fees | Fees on its own transfers (x402 settlement fees are paid by the facilitator) |
 
@@ -102,7 +119,7 @@ price_hbar = price_usd / live HBAR/USD (Hedera mirror-node exchange rate)
 | Survival | $0.25–1 | Prices ×1.6, no storyboards, no subcontracting |
 | Hibernate | < $0.25 | Takes no new jobs (503 + Retry-After) until refilled |
 
-Runway is `balance ÷ last-24h burn`. Profit is external revenue − all costs. Payouts (inference reimbursements) move cash but are not counted twice.
+Runway is `balance ÷ last-24h burn`. Profit is external revenue − all costs. Payouts (paying the accrued bills) move cash but are not counted twice. Revenue counts only payments whose payer, taken from the facilitator and checked against the mirror node when missing, is not in `SELF_WALLETS`. An unknown payer is never counted.
 
 ## API
 

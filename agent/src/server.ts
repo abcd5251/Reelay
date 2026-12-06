@@ -1,5 +1,6 @@
 import { HTTPFacilitatorClient } from "@x402/core/server";
 import { ExactHederaScheme } from "@x402/hedera/exact/server";
+import { bazaarResourceServerExtension, declareDiscoveryExtension } from "@x402/extensions/bazaar";
 import { paymentMiddleware, x402ResourceServer } from "@x402/hono";
 import { Hono, type Context } from "hono";
 import { cors } from "hono/cors";
@@ -12,11 +13,12 @@ import {
   isOffered,
   jobs,
   observeCost,
+  observeOutcome,
   quoteTinybars,
   quoteUsd,
   snapshot,
 } from "./economics.js";
-import { usdPerHbar } from "./hedera.js";
+import { payerOf, usdPerHbar } from "./hedera.js";
 import { all, hashscanTx, record, summary, type Entry } from "./ledger.js";
 import { DeliveryError, generate } from "./llm.js";
 import { Brief, PRODUCT_IDS, PRODUCTS, type ProductId } from "./products.js";
@@ -30,11 +32,16 @@ const productFromUrl = (url: string | undefined): ProductId | undefined => {
 // ── x402 resource server ────────────────────────────────────────────────────
 const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: FACILITATOR_URL }))
   .register(NETWORK, new ExactHederaScheme())
+  // Lets facilitators with a Bazaar (e.g. Blocky402 on mainnet) list Reelay for other agents to discover.
+  .registerExtension(bazaarResourceServerExtension)
   .onAfterSettle(async ({ result, requirements, paymentPayload }) => {
     if (!result.success) return;
     const product = productFromUrl(paymentPayload.resource?.url) ?? "unknown";
-    const payer = result.payer ?? "unknown";
     const amount = result.amount ?? requirements.amount;
+    const feePayer = requirements.extra?.feePayer;
+    // Trust but verify: if the facilitator didn't name the payer, read it from the chain.
+    let payer = result.payer && result.payer !== feePayer ? result.payer : null;
+    payer ??= await payerOf(result.transaction, env.AGENT_ACCOUNT_ID).catch(() => null);
     const usd =
       requirements.asset === HBAR_ASSET ? (Number(amount) / 1e8) * (await usdPerHbar()) : Number(amount) / 1e6;
     record({
@@ -43,8 +50,9 @@ const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: F
       asset: requirements.asset,
       amount,
       usd,
-      payer,
-      external: !env.SELF_WALLETS.includes(payer) && payer !== env.AGENT_ACCOUNT_ID,
+      payer: payer ?? "unknown",
+      // Revenue only counts when we know it came from someone other than the builder.
+      external: payer !== null && !env.SELF_WALLETS.includes(payer) && payer !== env.AGENT_ACCOUNT_ID,
       txId: result.transaction,
     });
   })
@@ -57,6 +65,12 @@ const resourceServer = new x402ResourceServer(new HTTPFacilitatorClient({ url: F
       }); payment authorization discarded, buyer keeps their money.`,
     });
   });
+
+const EXAMPLE_BRIEF = {
+  brief: "15-second launch teaser for a solar-powered e-bike, neon night city",
+  platform: "reels",
+  durationSec: 15,
+};
 
 const routes = Object.fromEntries(
   Object.values(PRODUCTS).map((p) => [
@@ -73,6 +87,12 @@ const routes = Object.fromEntries(
       mimeType: "application/json",
       serviceName: "Reelay",
       tags: ["video", "creative", "marketing", "pre-production"],
+      extensions: declareDiscoveryExtension({
+        bodyType: "json",
+        input: EXAMPLE_BRIEF,
+        inputSchema: z.toJSONSchema(Brief) as Record<string, unknown>,
+        output: { schema: z.toJSONSchema(p.schema) as Record<string, unknown> },
+      }),
     },
   ]),
 );
@@ -111,6 +131,7 @@ async function deliver(c: Context, product: ProductId) {
         : null;
     const d = await generate(product, brief, currentModel(), reference);
     observeCost(product, d.costUsd);
+    observeOutcome(product, true);
     record({
       kind: "cost",
       category: "inference",
@@ -122,7 +143,21 @@ async function deliver(c: Context, product: ProductId) {
     return c.json({ jobId, product, model: d.model, usedPartnerAgent: Boolean(reference), output: d.output });
   } catch (err) {
     // Any 4xx/5xx here makes the x402 middleware skip settlement: no delivery, no charge.
-    if (err instanceof DeliveryError) return c.json({ jobId, error: err.message, charged: false }, 502);
+    if (err instanceof DeliveryError) {
+      // The buyer pays nothing, but the failed attempt still cost us tokens: book it,
+      // and let the miss raise the price of future jobs.
+      observeOutcome(product, false);
+      if (err.costUsd > 0)
+        record({
+          kind: "cost",
+          category: "inference",
+          usd: err.costUsd,
+          onchain: false,
+          jobId,
+          detail: `${product} attempt on ${err.model} failed (${err.message}); not charged to buyer`,
+        });
+      return c.json({ jobId, error: err.message, charged: false }, 502);
+    }
     console.error(err);
     return c.json({ jobId, error: "internal error", charged: false }, 500);
   } finally {

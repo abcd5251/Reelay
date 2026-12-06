@@ -10,8 +10,12 @@ import fs from "node:fs";
 import path from "node:path";
 import { env } from "./config.js";
 import { mirrorTxId, submitToTopic, usdPerHbar } from "./hedera.js";
+import { MIRROR_URL } from "./config.js";
 
-export type CostCategory = "inference" | "network" | "hcs" | "subcontract";
+export type CostCategory = "inference" | "compute" | "network" | "hcs" | "subcontract";
+
+/** Costs that are metered off-chain first and then paid on-chain in batches. */
+export const ACCRUED: CostCategory[] = ["inference", "compute"];
 
 export type Entry =
   | {
@@ -64,7 +68,7 @@ export type Entry =
 
 type NewEntry = Entry extends infer E ? (E extends Entry ? Omit<E, "id" | "at"> : never) : never;
 
-const FILE = path.resolve("data/ledger.jsonl");
+const FILE = path.resolve(process.env.DATA_DIR ?? "data", "ledger.jsonl");
 fs.mkdirSync(path.dirname(FILE), { recursive: true });
 
 const entries: Entry[] = fs.existsSync(FILE)
@@ -75,7 +79,53 @@ const entries: Entry[] = fs.existsSync(FILE)
       .map((l) => JSON.parse(l) as Entry)
   : [];
 
-let seq = entries.length;
+/**
+ * A fresh host (new container, wiped disk) starts with no local file. The HCS
+ * topic is the durable copy, so rebuild the books from the mirror node. HCS
+ * fees are not published one by one; the periodic "hcs-fees" roll-ups stand in
+ * for them.
+ */
+export async function restoreFromHcs(): Promise<number> {
+  if (entries.length || !env.LEDGER_TOPIC_ID) return 0;
+  let next: string | null = `/api/v1/topics/${env.LEDGER_TOPIC_ID}/messages?limit=100&order=asc`;
+  const restored: Entry[] = [];
+  while (next) {
+    const res = await fetch(MIRROR_URL + next);
+    if (!res.ok) throw new Error(`restore: HTTP ${res.status}`);
+    const j = (await res.json()) as { messages: { message: string }[]; links: { next: string | null } };
+    for (const m of j.messages) {
+      try {
+        const { v, agent, ...e } = JSON.parse(Buffer.from(m.message, "base64").toString("utf8"));
+        if (v !== 1 || agent !== env.AGENT_ACCOUNT_ID) continue;
+        restored.push(e as Entry);
+        if (e.kind === "event" && e.event === "hcs-fees") {
+          const f = JSON.parse(e.detail) as { usd: number; hbar: number; messages: number };
+          restored.push({
+            kind: "cost",
+            id: `${e.id}-fees`,
+            at: e.at,
+            category: "hcs",
+            usd: f.usd,
+            hbar: f.hbar,
+            onchain: true,
+            detail: `HCS fees for ${f.messages} ledger messages (restored roll-up)`,
+          });
+        }
+      } catch {
+        /* not one of ours */
+      }
+    }
+    next = j.links?.next ?? null;
+  }
+  entries.push(...restored);
+  fs.writeFileSync(FILE, restored.map((e) => JSON.stringify(e)).join("\n") + (restored.length ? "\n" : ""));
+  seq = Math.max(0, ...restored.map((e) => Number(/^L(\d+)$/.exec(e.id)?.[1] ?? 0)));
+  lastRollup = entries.findLastIndex((e) => e.kind === "event" && e.event === "hcs-fees");
+  return restored.length;
+}
+
+let lastRollup = entries.findLastIndex((e) => e.kind === "event" && e.event === "hcs-fees");
+let seq = Math.max(0, ...entries.map((e) => Number(/^L(\d+)$/.exec(e.id)?.[1] ?? 0)));
 const nextId = () => `L${String(++seq).padStart(6, "0")}`;
 
 /** Messages waiting to be written to HCS, sent one at a time in order. */
@@ -178,14 +228,33 @@ export function summary(sinceMs = 0) {
   };
 }
 
-/** Cost booked but not yet paid on-chain (inference the agent still owes). */
-export function unpaidInferenceUsd(): number {
+/** Cost booked but not yet paid on-chain (inference or compute the agent still owes). */
+export function unpaidUsd(category: CostCategory): number {
   let owed = 0;
   for (const e of entries) {
-    if (e.kind === "cost" && e.category === "inference") owed += e.usd;
-    if (e.kind === "payout" && e.category === "inference") owed -= e.usd;
+    if (e.kind === "cost" && e.category === category && !e.onchain) owed += e.usd;
+    if (e.kind === "payout" && e.category === category) owed -= e.usd;
   }
   return Math.max(0, round(owed));
+}
+
+export const unpaidInferenceUsd = () => round(ACCRUED.reduce((a, c) => a + unpaidUsd(c), 0));
+
+/** HCS fees booked locally since the last roll-up, published so the on-chain books include them. */
+export function rollupHcsFees() {
+  const since = entries.slice(lastRollup + 1);
+  const fees = since.filter((e): e is Extract<Entry, { kind: "cost" }> => e.kind === "cost" && e.category === "hcs");
+  if (!fees.length) return;
+  const e = record({
+    kind: "event",
+    event: "hcs-fees",
+    detail: JSON.stringify({
+      usd: round(sum(fees.map((f) => f.usd))),
+      hbar: round(sum(fees.map((f) => f.hbar ?? 0))),
+      messages: fees.length,
+    }),
+  });
+  lastRollup = entries.indexOf(e);
 }
 
 export function hashscanTx(txId: string, base: string) {

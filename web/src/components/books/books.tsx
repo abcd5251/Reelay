@@ -81,10 +81,10 @@ export function Books() {
         <div className="grid grid-cols-2 gap-4 sm:grid-cols-3">
           <Tile label="Revenue" value={fmtUsd(a.revenueUsd)} sub={`${fmtUsd(status.last24h.revenueUsd)} last 24h`} />
           <Tile label="Costs" value={fmtUsd(a.costUsd)} sub={`${fmtUsd(a.paidOnchainUsd)} paid on-chain`} />
-          <Tile label="Gross margin" value={a.margin === null ? "—" : `${Math.round(a.margin * 100)}%`} sub="after inference & fees" />
+          <Tile label="Gross margin" value={a.margin === null ? "—" : `${Math.round(a.margin * 100)}%`} sub="after inference, compute & fees" />
           <Tile label="Balance" value={`${e.balanceHbar.toFixed(2)} ℏ`} sub={fmtUsd(e.balanceUsd)} />
           <Tile label="Runway" value={e.runwayDays > 999 ? "999+ d" : `${e.runwayDays.toFixed(1)} d`} sub="at last 24h burn" />
-          <Tile label="Inference owed" value={fmtUsd(e.owedInferenceUsd)} sub="paid on-chain in batches" />
+          <Tile label="Bills owed" value={fmtUsd(e.owedInferenceUsd)} sub="inference + compute, paid on-chain" />
         </div>
       </section>
 
@@ -183,6 +183,7 @@ function ModeLadder({ status }: { status: Status }) {
 
 const CATEGORY_LABEL: Record<string, string> = {
   inference: "Claude inference",
+  compute: "Hosting (compute)",
   subcontract: "Partner agents (x402)",
   hcs: "HCS ledger messages",
   network: "Hedera network fees",

@@ -41,7 +41,7 @@ function toRow(e: LedgerEntry): Row | null {
         tone: "text-rose",
       };
     case "payout":
-      return { key: e.id, what: "inference", amount: `-${amt(e.usd)}`, status: "PAID", tone: "text-gold" };
+      return { key: e.id, what: e.category, amount: `-${amt(e.usd)}`, status: "PAID", tone: "text-gold" };
     case "event":
       if (e.event === "not-charged")
         return { key: e.id, what: "no delivery", amount: "0", status: "NO CHARGE", tone: "text-sky" };

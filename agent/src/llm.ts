@@ -22,7 +22,19 @@ export function tokenCostUsd(model: string, input: number, output: number): numb
   return (input * p.input + output * p.output) / 1e6;
 }
 
-export class DeliveryError extends Error {}
+/**
+ * The job could not be delivered. `costUsd` is what the attempt still cost
+ * (tokens are billed even when the output is unusable), so the books stay honest.
+ */
+export class DeliveryError extends Error {
+  constructor(
+    message: string,
+    readonly costUsd = 0,
+    readonly model?: string,
+  ) {
+    super(message);
+  }
+}
 
 export interface Delivery {
   output: unknown;
@@ -39,14 +51,16 @@ export async function generate(
 ): Promise<Delivery> {
   const p = PRODUCTS[product];
   const fallback = FALLBACK_MODELS.has(model);
+  const format = betaZodOutputFormat(p.schema);
 
   let res;
   try {
-    res = await anthropic.beta.messages.parse({
+    // create() rather than parse(): we validate ourselves so a bad output still reports its token cost.
+    res = await anthropic.beta.messages.create({
       model,
       max_tokens: p.maxTokens,
       ...(fallback ? { betas: ["server-side-fallback-2026-07-01"], fallbacks: "default" as const } : {}),
-      output_config: { effort: p.effort, format: betaZodOutputFormat(p.schema) },
+      output_config: { effort: p.effort, format },
       system: [{ type: "text", text: p.system, cache_control: { type: "ephemeral" } }],
       messages: [{ role: "user", content: userPrompt(brief, reference) }],
     });
@@ -55,10 +69,6 @@ export async function generate(
     if (err instanceof Anthropic.APIError) throw new DeliveryError(`model error ${err.status}`);
     throw err;
   }
-
-  if (res.stop_reason === "refusal") throw new DeliveryError("model declined this brief");
-  if (res.stop_reason === "max_tokens") throw new DeliveryError("output truncated");
-  if (!res.parsed_output) throw new DeliveryError("model output did not match the product schema");
 
   const u = res.usage;
   const served = res.model;
@@ -72,8 +82,18 @@ export async function generate(
       u.output_tokens * price.output) /
     1e6;
 
+  if (res.stop_reason === "refusal") throw new DeliveryError("model declined this brief", costUsd, served);
+  if (res.stop_reason === "max_tokens") throw new DeliveryError("output truncated", costUsd, served);
+  const text = res.content.flatMap((b) => (b.type === "text" ? [b.text] : [])).join("");
+  let output: unknown;
+  try {
+    output = format.parse(text);
+  } catch {
+    throw new DeliveryError("model output did not match the product schema", costUsd, served);
+  }
+
   return {
-    output: res.parsed_output,
+    output,
     model: served,
     usage: { input: u.input_tokens, output: u.output_tokens, cacheRead, cacheWrite },
     costUsd,

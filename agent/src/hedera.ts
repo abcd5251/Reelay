@@ -92,3 +92,22 @@ export function mirrorTxId(txId: string): string {
   const [s, n] = ts.split(".");
   return `${acct}-${s}-${n}`;
 }
+
+/**
+ * Who actually paid `recipient` in a transaction, read from the mirror node:
+ * the account with the largest HBAR debit other than the fee-paying account.
+ */
+export async function payerOf(txId: string, recipient: string): Promise<string | null> {
+  const feePayer = txId.split("@")[0];
+  for (let i = 0; i < 6; i++) {
+    await new Promise((r) => setTimeout(r, 2000));
+    const res = await fetch(`${MIRROR_URL}/api/v1/transactions/${mirrorTxId(txId)}`);
+    if (!res.ok) continue;
+    const j = (await res.json()) as { transactions?: { transfers: { account: string; amount: number }[] }[] };
+    const transfers = j.transactions?.[0]?.transfers ?? [];
+    if (!transfers.some((t) => t.account === recipient && t.amount > 0)) return null;
+    const debits = transfers.filter((t) => t.amount < 0 && t.account !== feePayer).sort((a, b) => a.amount - b.amount);
+    return debits[0]?.account ?? null;
+  }
+  return null;
+}

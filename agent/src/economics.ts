@@ -9,7 +9,7 @@
  */
 import { env } from "./config.js";
 import { hbarBalance, sendHbar, usdPerHbar } from "./hedera.js";
-import { record, summary, unpaidInferenceUsd } from "./ledger.js";
+import { ACCRUED, record, summary, unpaidInferenceUsd, unpaidUsd } from "./ledger.js";
 import { tokenCostUsd } from "./llm.js";
 import { PRODUCTS, type ProductId } from "./products.js";
 
@@ -47,6 +47,22 @@ export function observeCost(product: ProductId, usd: number) {
   avgCost[product] = avgCost[product] * 0.7 + usd * 0.3;
 }
 
+/**
+ * Share of attempts that end in a delivery. Failed attempts are never charged
+ * but still burn tokens, so each paid job has to carry the cost of the misses.
+ */
+const successRate: Record<ProductId, number> = Object.fromEntries(
+  Object.values(PRODUCTS).map((p) => [p.id, 1]),
+) as Record<ProductId, number>;
+export function observeOutcome(product: ProductId, delivered: boolean) {
+  successRate[product] = Math.max(0.5, successRate[product] * 0.9 + (delivered ? 0.1 : 0));
+}
+
+/** Expected cost of one delivered job: attempt cost spread over successes, plus partner spend. */
+function expectedCost(product: ProductId) {
+  return avgCost[product] / successRate[product] + (avgSubcontract[product] ?? 0);
+}
+
 /** Average spend on subcontractors per job, folded into the price of products that use them. */
 const avgSubcontract: Partial<Record<ProductId, number>> = {};
 export function observeSubcontract(product: ProductId, usd: number) {
@@ -71,7 +87,7 @@ function demandMultiplier() {
 }
 
 export function quoteUsd(product: ProductId): number {
-  const base = (avgCost[product] + (avgSubcontract[product] ?? 0)) / (1 - env.TARGET_MARGIN);
+  const base = expectedCost(product) / (1 - env.TARGET_MARGIN);
   const usd = base * MODE_RULES[state.mode].multiplier * demandMultiplier();
   return Math.max(MIN_PRICE_USD, Math.round(usd * 10000) / 10000);
 }
@@ -122,26 +138,54 @@ export async function tick() {
   }
 }
 
+/**
+ * Compute: the agent's hosting bill, accrued by the hour from COMPUTE_USD_PER_DAY
+ * (your host's real price) and paid on-chain with the inference bill.
+ */
+let lastComputeAt = Date.now();
+export function accrueCompute() {
+  const perDay = env.COMPUTE_USD_PER_DAY;
+  const now = Date.now();
+  const hours = (now - lastComputeAt) / 3_600_000;
+  lastComputeAt = now;
+  if (!perDay || hours <= 0) return;
+  record({
+    kind: "cost",
+    category: "compute",
+    usd: Math.round(((perDay * hours) / 24) * 1e6) / 1e6,
+    onchain: false,
+    detail: `Hosting, ${hours.toFixed(2)}h at $${perDay}/day`,
+  });
+}
+
 let paying = false;
-/** Settle the accrued inference bill on-chain when it passes the threshold. */
+/**
+ * Pay the accrued inference and compute bills on-chain, in HBAR, to the account
+ * that fronts them (OPERATOR_PAYEE_ACCOUNT_ID), once they pass the threshold.
+ */
 export async function payInference(force = false) {
-  if (paying || !env.INFERENCE_PAYEE_ACCOUNT_ID) return;
+  const payee = env.OPERATOR_PAYEE_ACCOUNT_ID;
+  if (paying || !payee) return;
   const owed = unpaidInferenceUsd();
   if (owed <= 0 || (!force && owed < env.REIMBURSE_THRESHOLD_USD)) return;
   paying = true;
   try {
     const rate = await usdPerHbar();
+    const parts = ACCRUED.map((c) => ({ c, usd: unpaidUsd(c) })).filter((p) => p.usd > 0);
     const hbar = Math.ceil((owed / rate) * 1e8) / 1e8;
-    const r = await sendHbar(env.INFERENCE_PAYEE_ACCOUNT_ID, hbar, `Reelay inference bill $${owed.toFixed(4)}`);
-    record({
-      kind: "payout",
-      category: "inference",
-      usd: owed,
-      hbar,
-      to: env.INFERENCE_PAYEE_ACCOUNT_ID,
-      txId: r.txId,
-      detail: `Paid accrued Claude inference ($${owed.toFixed(4)})`,
-    });
+    const memo = `Reelay bill: ${parts.map((p) => `${p.c} $${p.usd.toFixed(4)}`).join(", ")}`;
+    const r = await sendHbar(payee, hbar, memo);
+    for (const p of parts) {
+      record({
+        kind: "payout",
+        category: p.c,
+        usd: p.usd,
+        hbar: Math.round((p.usd / rate) * 1e8) / 1e8,
+        to: payee,
+        txId: r.txId,
+        detail: `Paid accrued ${p.c === "inference" ? "Claude inference" : "hosting"} ($${p.usd.toFixed(4)})`,
+      });
+    }
     record({
       kind: "cost",
       category: "network",
@@ -149,10 +193,10 @@ export async function payInference(force = false) {
       hbar: r.feeHbar,
       txId: r.txId,
       onchain: true,
-      detail: "Network fee for inference payout",
+      detail: "Network fee for bill payment",
     });
   } catch (err) {
-    console.error("[economics] inference payout failed:", (err as Error).message);
+    console.error("[economics] bill payment failed:", (err as Error).message);
   } finally {
     paying = false;
   }
@@ -194,7 +238,8 @@ export function snapshot() {
         p.id,
         {
           usd: quoteUsd(p.id),
-          avgCostUsd: avgCost[p.id] + (avgSubcontract[p.id] ?? 0),
+          avgCostUsd: Math.round(expectedCost(p.id) * 1e6) / 1e6,
+          successRate: Math.round(successRate[p.id] * 1000) / 1000,
           offered: isOffered(p.id),
         },
       ]),
