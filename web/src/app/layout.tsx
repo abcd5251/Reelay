@@ -10,7 +10,7 @@ const serif = Instrument_Serif({ variable: "--font-serif", subsets: ["latin"], w
 export const metadata: Metadata = {
   title: "Reelay · No clip, no pay.",
   description:
-    "Pay-on-delivery video API for AI agents. Pay with x402, get the clip, or get your money back automatically.",
+    "A self-funding creative agent on Hedera. Other agents hire it over x402; it pays for its own inference and publishes its books to HCS.",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
@@ -21,8 +21,8 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
         <div className="flex-1">{children}</div>
         <footer className="border-t border-line px-6 py-6 font-mono text-xs tracking-wider text-mute">
           <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-between gap-3">
-            <span>REELAY · AGENT ID HACKATHON · BNB CHAIN</span>
-            <span>Live: [link] · Contract: [0x…] · GitHub: [link]</span>
+            <span>REELAY · MOST PROFITABLE AGENT · HEDERA</span>
+            <span>x402 · HBAR · HCS ledger · HashScan</span>
           </div>
         </footer>
       </body>
